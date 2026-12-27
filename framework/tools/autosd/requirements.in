@@ -1,0 +1,10 @@
+# AutoSD adapter: upstream's own requirements (asd_litellm/requirements.txt: litellm, tqdm,
+# requests; pinned to the versions the other litellm adapters use) + the C and Go parsers that
+# find the function to debug (the same pins as autofl).
+# Direct dependencies only; the full tree with hashes is requirements.lock (framework/lib/pyenv.sh lock).
+litellm==1.110.3
+tqdm==4.70.1
+requests==2.34.2
+tree-sitter==0.26.0
+tree-sitter-c==0.24.2
+tree-sitter-go==0.25.0

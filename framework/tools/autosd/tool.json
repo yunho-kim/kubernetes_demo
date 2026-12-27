@@ -1,0 +1,8 @@
+{
+  "name": "autosd",
+  "kind": "apr",
+  "description": "AutoSD: LLM-driven scientific debugging — upstream's loop (hypothesis/prediction, a debugger or REPLACE-and-run experiment, observation, conclusion; at most 3 attempts, then a repaired function) and prompt template, with pdb replaced by gdb (HAProxy) / Delve (Kubernetes) in a sandbox of the buggy image; the function to debug is the ground-truth one by default (the paper's perfect method-level FL; recorded) or from a cvebench FL ranking (--localization fl)",
+  "reference": "S. Kang, B. Chen, S. Yoo, J.-G. Lou. Explainable automated debugging via large language model-driven scientific debugging. Empirical Software Engineering 30:45, 2025.",
+  "url": "https://arxiv.org/abs/2304.02195 (source: from the authors on request; not public)",
+  "granularity": "patch"
+}

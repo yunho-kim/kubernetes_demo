@@ -1,0 +1,691 @@
+#!/usr/bin/env python3
+"""run — cvebench APR adapter for AutoSD (S. Kang, B. Chen, S. Yoo, J.-G. Lou: Explainable
+automated debugging via large language model-driven scientific debugging, EMSE 2025).
+
+    run <results-dir> <workdir> -o <out-dir> [--localization perfect|fl] [--fl sbfl:ochiai]
+        [--function FILE:LINE] [--steps 3] [--runs 1] [--model M] [--base-url URL]
+        [--api completion|chat] [--temperature 0] [--keep-comments] [--no-redact] [--fresh]
+        [--replay FILE]
+
+LLM endpoint: OPENAI_BASE_URL (or --base-url) of an OpenAI-compatible server, OPENAI_API_KEY,
+ASD_MODEL (or --model; default: the first model the server lists) — or, without a base URL, any
+litellm model name in ASD_MODEL (upstream's default gpt-4.1-mini).
+
+What is AutoSD's and what is cvebench's
+  * Upstream, imported unchanged from framework/tools/autosd/upstream/asd/demo.py (the authors'
+    litellm port of AutoSD's demo; not public — prepare.sh): the scientific-debugging loop
+    (PromptBuilder.single_step / take_steps: Hypothesis + Prediction, Experiment, Observation,
+    Conclusion; stop at <DEBUGGING DONE>; at most --steps attempts, 3 = the paper's and the demo's
+    limit), the query parameters (temperature 0, upstream's stop tokens and token limits, 5
+    retries, 8 s before every query) and the prompt template zero_shot_detailed.txt (the
+    scientific-method instructions and examples).
+  * Adapted to C / Go (the demo debugs one Python function with pdb):
+      function      the paper gives AutoSD the buggy method ("perfect method-level FL"):
+                    --localization perfect (default) = the function enclosing the first
+                    ground-truth line (results/<bug>/ground_truth.json) — oracle information,
+                    recorded in autosd.json; --localization fl = the function enclosing the
+                    highest-ranked source line of a cvebench FL ranking (--fl, default
+                    sbfl:ochiai); --function FILE:LINE = that function.
+      description   the template's Description section names the C / Go function (at its file,
+                    numbered with its real line numbers, so experiments use real lines) and adds
+                    the failing test (comments removed, CVE ids redacted, as for every agent)
+                    and its failure output (cvebench-test trigger in the sandbox).
+      debugger      pdb -> gdb for HAProxy (every haproxy the trigger reg-test starts runs under
+                    gdb, the experiment's commands as -ex) or Delve for Kubernetes (an
+                    unoptimised test binary of the trigger's package). Experiment scripts keep
+                    pdb's form (`b file:line ;; c ;; p expr`) and are translated (b, c, p, n, s,
+                    r, bt, ...); a script ending in `p expr` is unrolled over the later hits of
+                    the breakpoint as upstream does (at most 50 hits), and a breakpoint the test
+                    never reaches gives upstream's "[The breakpoint line was not covered by the
+                    test.]".
+      edit          REPLACE(line, old, new) AND RUN (the only edit the demo implements) edits the
+                    file in the sandbox, rebuilds and runs the trigger (cvebench-test), restores
+                    the file; observation = the first failure message, upstream's "[No exception
+                    triggered]" when the test passes, or the compiler error.
+      repair        "The repaired code (full function) is:" + ```c, or ```go + "func" (upstream:
+                    "(full method, without comments)" + ```python + "def"; comments are kept so
+                    the patch does not delete them); the token limit grows with the function
+                    (upstream's 512 cannot hold a long C function). The function replaces the
+                    original in the sandbox tree and is exported with `cvebench diff`.
+      LLM API       --api completion (default with a base URL): raw text completion
+                    (/v1/completions) — what AutoSD was designed for (text-davinci-003).
+                    --api chat: upstream's port unchanged (a chat model is told to continue the
+                    document); chat models served locally open a code fence instead, so the stop
+                    token "`" ends every experiment empty.
+      queries       upstream's, with three changes for C / Go code and current models: the
+                    experiment command may be 300 tokens (upstream 100 cut REPLACE commands of
+                    long C / Go lines before "AND RUN"); the hypothesis also stops at
+                    "Experiment (" and "\nObservation" (models copy the template's
+                    "Example 1 (... script)" label and then invent the observation); REPLACE
+                    is refused outside the function's lines (upstream shows only the function);
+                    REPLACE arguments are read as string literals (\" \n \t), upstream's csv
+                    reading only when that fails (csv splits a C / Go string literal at \").
+Outputs: candidates/run<k>.patch; runs/run<k>/ prompt.txt (the whole log), trace.txt (up to the
+repair request), experiments.jsonl, failure.txt; function.json; autosd.json (summary).
+--replay FILE: no LLM — the model's completions come from FILE (a JSON list, in order; "@FUNCTION@"
+= the original function after the fence): a pipeline self-test (selftest-c.json, selftest-go.json).
+The harness (cvebench apr) then validates every candidate in a clean image.
+"""
+import argparse
+import ast
+import csv
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FW_ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
+sys.path.insert(0, os.path.join(FW_ROOT, "lib"))
+import aprsandbox as sb  # noqa: E402
+import venvcheck  # noqa: E402
+
+UPSTREAM = os.path.join(HERE, "upstream", "asd")
+DLV = os.path.join(HERE, "bin", "dlv")
+MAX_HITS = 50                 # unrolled breakpoint hits per experiment
+EXPERIMENT_TOKENS = 300       # upstream: 100 (one short Python line); a REPLACE of a C / Go line needs more
+FAIL_LINES = 40               # lines of each failing test's output (cvebench-test)
+LANG = {"c": dict(name="C", fence="c", prime="", test_fence="", debugger="gdb"),
+        "go": dict(name="Go", fence="go", prime="func", test_fence="go", debugger="delve")}
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+# ------------------------------------------------------------------ the function to debug
+def enclosing_function(path, line, lang):
+    """(begin, end, name) of the function definition containing line <line> of <path>."""
+    from tree_sitter import Language, Parser
+    if lang == "go":
+        import tree_sitter_go as ts
+        kinds = ("function_declaration", "method_declaration")
+    else:
+        import tree_sitter_c as ts
+        kinds = ("function_definition",)
+    try:
+        data = open(path, "rb").read()
+    except OSError:
+        return None
+    best = None
+
+    def visit(node):
+        nonlocal best
+        b, e = node.start_point[0] + 1, node.end_point[0] + 1
+        if not b <= line <= e:
+            return
+        if node.type in kinds:
+            best = node                    # outermost definition wins (C has no nested ones)
+            return
+        for c in node.children:
+            visit(c)
+    visit(Parser(Language(ts.language())).parse(data).root_node)
+    if best is None:
+        return None
+    nm = best.child_by_field_name("name")
+    if nm is None:                         # C: dig the identifier out of the declarator
+        d = best.child_by_field_name("declarator")
+        while d is not None and d.type != "identifier":
+            d = d.child_by_field_name("declarator") or next(
+                (c for c in d.children if c.type == "identifier" or "declarator" in c.type), None)
+        nm = d
+    name = data[nm.start_byte:nm.end_byte].decode("utf-8", "replace") if nm is not None else "?"
+    return best.start_point[0] + 1, best.end_point[0] + 1, name
+
+
+def is_source(rel, lang):
+    if lang == "go":
+        parts = rel.split("/")
+        return (rel.endswith(".go") and not rel.endswith("_test.go") and parts[0] != "vendor"
+                and not {"testing", "fake", "testutil"} & set(parts[:-1]))
+    return rel.endswith((".c", ".h")) and rel.startswith(("src/", "include/"))
+
+
+def choose_function(bug, results, tree, args):
+    if args.function:
+        f, _, ln = args.function.rpartition(":")
+        cands, how = [(f, int(ln), None)], "given (--function)"
+    elif args.localization == "perfect":
+        gt = json.load(open(os.path.join(results, "ground_truth.json")))
+        cands = [(l["file"], int(l["line"]), None) for l in gt["lines"]]
+        how = "perfect method-level FL (ground truth; oracle, as in the AutoSD paper)"
+    else:
+        tool, _, formula = args.fl.partition(":")
+        p = os.path.join(results, "fl", tool, "ranking.json")
+        if not os.path.exists(p):
+            raise SystemExit(f"--fl {args.fl}: {p} not found (cvebench fl -t {tool})")
+        fs = json.load(open(p))["formulas"]
+        name = formula or next(iter(fs))
+        cands = [(r["file"], int(r["line"]), i + 1) for i, r in enumerate(fs[name]["top"])]
+        how = f"function of the top-ranked source line of {tool}:{name}"
+    for f, ln, rank in cands:
+        if not is_source(f, bug.lang) and not args.function:
+            continue
+        r = enclosing_function(os.path.join(tree, f), ln, bug.lang)
+        if r:
+            b, e, name = r
+            return {"file": f, "line": ln, "rank": rank, "name": name, "begin": b, "end": e, "how": how,
+                    "oracle": args.localization == "perfect" and not args.function}
+    raise SystemExit(f"[autosd] no function found ({how})")
+
+
+# ------------------------------------------------------------------ the sandbox
+class Sandbox:
+    """A container of the bug's buggy image (--network none) with the cvebench helpers."""
+
+    def __init__(self, bug, sbx):
+        self.bug = bug
+        mounts = ["-v", f"{sbx}:/cvebench:ro"]
+        if bug.lang == "go":
+            mounts += ["-v", f"{DLV}:/usr/local/bin/dlv:ro"]
+        self.env = {"PATH": sb.SANDBOX_PATH, **bug.env(bug.src)}
+        r = sb.sh(["docker", "run", "-d", "--rm", *sb.DOCKER_ARGS, *mounts, bug.image, "sleep", "infinity"])
+        if r.returncode:
+            raise SystemExit(f"[autosd] cannot start the sandbox: {r.stderr}")
+        self.cid = r.stdout.strip()
+
+    def sh(self, script, timeout=900, input=None, env=None):
+        envs = [a for k, v in {**self.env, **(env or {})}.items() for a in ("-e", f"{k}={v}")]
+        try:
+            r = subprocess.run(["docker", "exec", "-i", *envs, "-w", self.bug.src, self.cid, "bash", "-c", script],
+                               input=input, capture_output=True, text=True, timeout=timeout, errors="replace")
+            return r.returncode, r.stdout + r.stderr
+        except subprocess.TimeoutExpired as e:
+            out = (e.stdout or b"").decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+            return 124, out + f"\n[timed out after {timeout}s]"
+
+    def read(self, rel):
+        return self.sh(f"cat {shlex.quote(rel)}")[1]
+
+    def write(self, rel, text):
+        rc, out = self.sh(f"cat > {shlex.quote(rel)}", input=text)
+        if rc:
+            raise RuntimeError(f"cannot write {rel}: {out}")
+
+    def kill(self):
+        sb.sh(["docker", "kill", self.cid])
+
+
+def failure_text(out):
+    """cvebench-test output without its summary / PASS lines (the template's error message)."""
+    keep = [l for l in out.splitlines() if l.strip() and not l.startswith(("== ", "PASS ", "SKIP "))]
+    return "\n".join(keep[:FAIL_LINES + 10]).strip()
+
+
+def first_failure(out):
+    """The first failure message of cvebench-test output (an edit experiment's observation)."""
+    lines = out.splitlines()
+    if any(l.startswith("BUILD FAILED") for l in lines):
+        err = next((l.strip() for l in lines if re.search(r"error|\.go:\d+:", l) and not l.startswith("BUILD")), "")
+        return f"BUILD FAILED: {err}".strip()
+    nfail = sum(1 for l in lines if l.startswith("FAIL "))
+    body = [l.strip() for l in lines if l.startswith("    ")]
+    body = [l for l in body if not l.startswith(("--- FAIL", "--- PASS", "goroutine ", "# "))]
+    if any("(no result: build failure" in l for l in lines):          # Go: the test package does not compile
+        err = next((l for l in body if re.search(r"\.go:\d+(:\d+)?: ", l)), body[0] if body else "")
+        return f"BUILD FAILED: {err}".strip()
+    msg = next((l for l in body if l.startswith("panic:")), body[0] if body else (lines[-1] if lines else ""))
+    return msg + (f" ({nfail} tests failed)" if nfail > 1 else "")
+
+
+# ------------------------------------------------------------------ experiments
+def translate(block, lang, state, default_file):
+    """One pdb-style command -> (kind, [debugger commands])."""
+    gdb = lang == "c"
+    m = re.match(r"(?:b|break|tbreak)\s+(.+)$", block)
+    if m:
+        loc, _, cond = m.group(1).partition(",")
+        loc, cond = loc.strip(), cond.strip()
+        if re.fullmatch(r"\d+", loc):
+            loc = f"{default_file}:{loc}"
+        state["bps"] += 1
+        if gdb:
+            return "break", [f"break {loc}" + (f" if {cond}" if cond else "")]
+        return "break", [f"break {loc}"] + ([f"condition {state['bps']} {cond}"] if cond else [])
+    if re.fullmatch(r"c|cont|continue|run", block):
+        if gdb and not state["started"]:
+            state["started"] = True
+            return "go", ["run"]
+        return "go", ["continue"]
+    m = re.match(r"(?:p|pp|print)\s+(.+)$", block)
+    if m:
+        return "print", [f"print {m.group(1).strip()}"]
+    simple = {"n": ("next", "next"), "next": ("next", "next"), "s": ("step", "step"), "step": ("step", "step"),
+              "r": ("finish", "stepout"), "return": ("finish", "stepout"),
+              "bt": ("bt 10", "stack 10"), "where": ("bt 10", "stack 10"), "w": ("bt 10", "stack 10"),
+              "a": ("info args", "args"), "args": ("info args", "args"),
+              "l": ("list", "list"), "list": ("list", "list"),
+              "info locals": ("info locals", "locals"), "locals": ("info locals", "locals")}
+    if block in simple:
+        kind = "go" if block in ("n", "next", "s", "step", "r", "return") else "other"
+        return kind, [simple[block][0 if gdb else 1]]
+    return "other", [block]
+
+
+def hit(text, lang):
+    if lang == "c":
+        return bool(re.search(r"hit (?:Temporary )?Breakpoint \d+|^Breakpoint \d+, |received signal|^\d+\t", text, re.M))
+    return "> [" in text or bool(re.search(r"^> \S", text, re.M))
+
+
+def value(text, lang):
+    """(is_error, text) of a print command's output."""
+    t = ANSI.sub("", text).strip()
+    lines = [l for l in t.splitlines() if l.strip()]
+    if not lines:
+        return True, "[no output]"
+    if lang == "c":
+        out = re.sub(r"^\$\d+ = ", "", " ".join(l.strip() for l in lines))
+        err = not re.match(r"^\$\d+ = ", lines[0])
+    else:
+        out = " ".join(l.strip() for l in lines)
+        err = out.startswith("Command failed") or "has exited with status" in out
+    return err, out
+
+
+class Experimenter:
+    def __init__(self, box, bug, func, trigger_ids):
+        self.box, self.bug, self.func, self.lang = box, bug, func, bug.lang
+        self.pkgs = {}
+        for tid in trigger_ids:
+            pkg, name = tid.split("::", 1)
+            self.pkgs.setdefault(pkg, set()).add(name.split("/")[0])
+        self.log = []
+
+    # ---- REPLACE(line, old, new) AND RUN — upstream's parsing and messages
+    def edit(self, debugger_cmd):
+        replace_cmd = debugger_cmd.removesuffix(") AND RUN").removeprefix("REPLACE(")
+        # The arguments as string literals with backslash escapes (\" \n \t): every C / Go
+        # string literal is double-quoted, and upstream's csv parsing (kept as the fallback; it
+        # suits Python's single-quoted strings) splits a field at its first \".
+        try:
+            replace_line, org_expr, new_expr = ast.literal_eval(f"({replace_cmd})")
+            assert isinstance(replace_line, int) and isinstance(org_expr, str) and isinstance(new_expr, str)
+        except Exception:
+            try:
+                replace_line, org_expr, new_expr = list(csv.reader([replace_cmd], skipinitialspace=True))[0]
+                replace_line = int(replace_line)
+            except ValueError:
+                return f"Could not parse {replace_cmd}; please specify three arguments."
+        if not self.func["begin"] <= replace_line <= self.func["end"]:
+            # upstream's debugging.py holds only the function (and the test): no other line exists
+            return (f"line {replace_line} is not in the function under debugging "
+                    f"({self.func['name']}, lines {self.func['begin']}-{self.func['end']})")
+        rel = self.func["file"]
+        orig = self.box.read(rel)
+        lines = orig.split("\n")
+        if not 1 <= replace_line <= len(lines):
+            return f"expr {org_expr} not found in line {replace_line}"
+        new_line = lines[replace_line - 1].replace(org_expr, new_expr)
+        if new_line == lines[replace_line - 1]:
+            return f"expr {org_expr} not found in line {replace_line}"
+        lines[replace_line - 1] = new_line
+        try:
+            self.box.write(rel, "\n".join(lines))
+            rc, out = self.box.sh("cvebench-test trigger", timeout=1200, env={"CVEBENCH_TEST_LINES": str(FAIL_LINES)})
+        finally:
+            self.box.write(rel, orig)
+        return "[No exception triggered]" if rc == 0 else first_failure(out)
+
+    # ---- debugger experiments
+    def debug(self, debugger_cmd, with_unroll=True):
+        blocks = [b.strip() for b in debugger_cmd.split(";;") if b.strip()]
+        if not blocks:
+            return "Unknown command."
+        unroll = with_unroll and debugger_cmd.split(";;")[-1].strip()[:2] == "p "
+        state = {"bps": 0, "started": False}
+        steps = [translate(b, self.lang, state, self.func["file"]) for b in blocks]
+        if self.lang == "c" and not state["started"]:
+            pos = next((i for i, (k, _) in enumerate(steps) if k != "break"), len(steps))
+            steps.insert(pos, ("go", ["run"]))
+        if unroll:
+            last = steps[-1]
+            steps += [("go", ["continue"]), last] * (MAX_HITS - 1)
+        outs = self._run_c(steps) if self.lang == "c" else self._run_go(steps)
+        if isinstance(outs, str):
+            return outs
+        return self._interpret(steps, outs, unroll)
+
+    def _run_c(self, steps):
+        cmds = ["set pagination off", "set confirm off", "set width 0", "set height 0",
+                "set print pretty off", "set print elements 64", "set print repeats 10",
+                "set print thread-events off", "set breakpoint pending off",
+                "handle SIGPIPE SIGTERM SIGINT SIGHUP SIGUSR1 SIGUSR2 SIGQUIT SIGALRM SIGCHLD nostop noprint pass"]
+        for i, (_, cs) in enumerate(steps):
+            cmds.append(f"echo @@AUTOSD {i}@@\\n")
+            cmds += cs
+        cmds.append(f"echo @@AUTOSD {len(steps)}@@\\n")
+        self.box.write("/tmp/autosd-gdb.cmds", "\n".join(cmds) + "\n")
+        rc, out = self.box.sh("autosd-gdb-run", timeout=600)
+        if out.startswith("BUILD FAILED"):
+            return out.splitlines()[0]
+        procs = [p for p in out.split("@@AUTOSD-PROCESS@@\n") if "@@AUTOSD 0@@" in p]
+        if not procs:
+            return "[The breakpoint line was not covered by the test.]"
+        parsed = []
+        for p in procs:
+            parts = re.split(r"@@AUTOSD (\d+)@@\n?", p)
+            parsed.append({int(parts[i]): parts[i + 1] for i in range(1, len(parts) - 1, 2)})
+        go_idx = [i for i, (k, _) in enumerate(steps) if k == "go"]
+        first = go_idx[0] if go_idx else 0
+        return next((d for d in parsed if hit(d.get(first, ""), "c")), parsed[0])
+
+    def _run_go(self, steps):
+        lines = [c for _, cs in steps for c in cs]
+        sizes = [len(cs) for _, cs in steps]
+        last = None
+        for pkg, names in self.pkgs.items():
+            pat = "^(" + "|".join(re.sub(r"([\\.+*?()|\[\]{}^$])", r"\\\1", n) for n in sorted(names)) + ")$"
+            rc, out = self.box.sh(f"autosd-dlv-run {shlex.quote(pkg)} {shlex.quote(pat)}", timeout=600,
+                                  input="\n".join(lines + ["exit", "y"]) + "\n")
+            resp = ANSI.sub("", out).split("(dlv) ")[1:]
+            if not resp:
+                last = out.strip().splitlines()[-1] if out.strip() else "[no debugger output]"
+                continue
+            per, k = {}, 0
+            for i, n in enumerate(sizes):         # a step may be several dlv commands (break + condition)
+                per[i] = "\n".join(resp[k:k + n])
+                k += n
+            go_idx = [i for i, (kd, _) in enumerate(steps) if kd == "go"]
+            if not go_idx or hit(per.get(go_idx[0], ""), "go"):
+                return per
+            last = per
+        return last if last is not None else "[The breakpoint line was not covered by the test.]"
+
+    def _interpret(self, steps, outs, unroll):
+        # a breakpoint the debugger rejected
+        for i, (k, _) in enumerate(steps):
+            if k == "break":
+                t = ANSI.sub("", outs.get(i, ""))
+                m = re.search(r"(No source file named.*|No line \d+ in .*|Command failed:.*)", t)
+                if m:
+                    return m.group(1).strip()
+        go_idx = [i for i, (k, _) in enumerate(steps) if k == "go"]
+        if unroll:
+            if go_idx and not hit(outs.get(go_idx[0], ""), self.lang):
+                return "[The breakpoint line was not covered by the test.]"
+            n_base = len(steps) - 2 * (MAX_HITS - 1)
+            vals = [value(outs.get(n_base - 1, ""), self.lang)]
+            for j in range(n_base, len(steps), 2):
+                if not hit(outs.get(j, ""), self.lang):
+                    break
+                vals.append(value(outs.get(j + 1, ""), self.lang))
+            # upstream: if every output is an error, return the first; else the non-error ones
+            if all(e for e, _ in vals):
+                return vals[0][1]
+            good = [v for e, v in vals if not e]
+            if len(good) == 1:
+                return str(good[0])
+            return "At each loop execution, the expression was: " + "[" + ", ".join(good) + "]"
+        t = ANSI.sub("", outs.get(len(steps) - 1, "")).strip()
+        return t.splitlines()[-1].strip() if t else "[no output]"
+
+
+# ------------------------------------------------------------------ sandbox scripts
+GDB_RUN = r"""#!/usr/bin/env bash
+# autosd-gdb-run — rebuild, then run the trigger reg-test with every haproxy it starts under gdb,
+# executing /tmp/autosd-gdb.cmds (one gdb command per line, each its own -ex); print each gdb's output.
+ulimit -n 65536 2>/dev/null || ulimit -n 4096 2>/dev/null || true
+export GCOV_PREFIX=/tmp/cvebench-gcov
+cvebench-build >/tmp/autosd-build.out || { cat /tmp/autosd-build.out; exit 1; }
+rm -rf /tmp/autosd-gdb && mkdir -p /tmp/autosd-gdb
+cat > /tmp/autosd-gdb/haproxy <<'EOF'
+#!/usr/bin/env bash
+out="/tmp/autosd-gdb/$(date +%s%N).$$.out"
+ex=(-ex "set args $(printf '%q ' "$@") 1>&3 2>&4")
+while IFS= read -r l; do ex+=(-ex "$l"); done < /tmp/autosd-gdb.cmds
+exec 3>&1 4>&2
+SHELL=/bin/bash gdb -q -batch -nx "${ex[@]}" "$HAPROXY_SRC/haproxy" >"$out" 2>&1 </dev/null &
+g=$!
+trap 'pkill -TERM -P "$g" 2>/dev/null' TERM INT
+wait "$g"; wait "$g"
+EOF
+chmod +x /tmp/autosd-gdb/haproxy
+cd "$HAPROXY_SRC" || exit 2
+HAPROXY_PROGRAM=/tmp/autosd-gdb/haproxy timeout -s KILL 300 vtest -t 240 /cvebench/trigger.vtc >/tmp/autosd-vtest.log 2>&1
+pkill -KILL -x gdb 2>/dev/null; pkill -KILL -x haproxy 2>/dev/null
+for f in $(ls /tmp/autosd-gdb/*.out 2>/dev/null | sort); do echo "@@AUTOSD-PROCESS@@"; cat "$f"; done
+true
+"""
+
+DLV_RUN = r"""#!/usr/bin/env bash
+# autosd-dlv-run <pkg dir> <-test.run pattern> — Delve on the unoptimised test binary of <pkg dir>
+# (autosd-dlv-build), commands from stdin.
+cd "$CVEBENCH_SRC/$1" || exit 2
+exec timeout -s KILL 500 dlv exec "/tmp/autosd-dbg/$(printf %s "$1" | tr / _).test" \
+  --allow-non-terminal-interactive=true --check-go-version=false -- -test.run "$2" -test.count=1 -test.timeout=400s 2>&1
+"""
+
+DLV_BUILD = r"""#!/usr/bin/env bash
+# autosd-dlv-build <pkg dir>... — unoptimised, uninlined test binaries for Delve.
+cd "$CVEBENCH_SRC" || exit 2
+mkdir -p /tmp/autosd-dbg
+for p in "$@"; do
+  go test -c -gcflags='all=-N -l' -o "/tmp/autosd-dbg/$(printf %s "$p" | tr / _).test" "./$p" || exit 1
+done
+"""
+
+
+# ------------------------------------------------------------------ AutoSD
+def template(bug, func, test_text, error_msg, numbered):
+    L = LANG[bug.lang]
+    t = open(os.path.join(UPSTREAM, "zero_shot_detailed.txt")).read().strip()   # as PromptBuilder
+    subs = [("I have the following python function and test (at {function_file})\n\n```python\n{function_code}\n```\n",
+             f"I have the following {L['name']} function of {bug.project} and test (at {{function_file}})\n\n"
+             f"```{L['fence']}\n{{function_code}}\n```\n\n```{L['test_fence']}\n{{test_code}}\n```\n"),
+            ("Example 1 (pdb script): `b debugging.py:lineno ;; c ;; p x != v`",
+             f"Example 1 ({L['debugger']} script): `b {{function_file}}:lineno ;; c ;; p x != v`")]
+    for old, new in subs:
+        if old not in t:
+            raise SystemExit(f"[autosd] upstream template changed: {old[:50]!r} not found")
+        t = t.replace(old, new)
+    vals = {"function_file": func["file"], "function_code": numbered, "test_code": test_text.strip(),
+            "error_msg": error_msg}
+    return re.sub(r"\{(function_file|function_code|test_code|error_msg)\}", lambda m: vals[m.group(1)], t)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("results")
+    ap.add_argument("workdir")
+    ap.add_argument("-o", "--out-dir", required=True)
+    ap.add_argument("--localization", choices=("perfect", "fl"), default="perfect",
+                    help="perfect: the ground-truth function (the paper's setting); fl: from --fl")
+    ap.add_argument("--fl", default="sbfl:ochiai", metavar="TOOL[:FORMULA]")
+    ap.add_argument("--function", default=None, metavar="FILE:LINE", help="debug the function enclosing FILE:LINE")
+    ap.add_argument("--steps", type=int, default=3, help="max scientific-debugging attempts (paper and demo: 3)")
+    ap.add_argument("--runs", type=int, default=1, help="independent runs (one candidate each)")
+    ap.add_argument("--model", default=os.getenv("ASD_MODEL"))
+    ap.add_argument("--base-url", default=os.getenv("OPENAI_BASE_URL"))
+    ap.add_argument("--api", choices=("completion", "chat"), default=None,
+                    help="completion (default with a base URL): raw text completion; chat: upstream's port as is")
+    ap.add_argument("--temperature", type=float, default=0.0, help="--api completion (upstream: 0)")
+    ap.add_argument("--no-redact", action="store_true")
+    ap.add_argument("--keep-comments", action="store_true")
+    ap.add_argument("--fresh", action="store_true", help="redo runs that already have a log")
+    ap.add_argument("--replay", default=None, metavar="FILE", help="no LLM: completions from FILE (self-test)")
+    args = ap.parse_args()
+
+    venvcheck.reexec(HERE, __file__)        # re-exec inside the venv (exits unless it is prepared)
+    if not os.path.exists(os.path.join(UPSTREAM, "demo.py")):
+        raise SystemExit(f"[autosd] upstream AutoSD missing — run {HERE}/prepare.sh")
+
+    bug = sb.Bug(args.workdir)
+    L = LANG[bug.lang]
+    bug.ensure_image("autosd")
+    if bug.lang == "go" and not os.access(DLV, os.X_OK):
+        raise SystemExit(f"[autosd] {DLV} missing — run {HERE}/prepare.sh")
+    base_url = args.base_url
+    model = "replay" if args.replay else (args.model or (sb.default_model(base_url, prefix="") if base_url else None))
+    if not model:
+        raise SystemExit("[autosd] no model: set ASD_MODEL (litellm name) or OPENAI_BASE_URL")
+    api = args.api or ("completion" if base_url else "chat")
+    out_dir = os.path.abspath(args.out_dir)
+    os.makedirs(os.path.join(out_dir, "candidates"), exist_ok=True)
+
+    sbx = os.path.join(out_dir, "sandbox")
+    trig = sb.write_helpers(bug, sbx, keep_comments=args.keep_comments, redact=not args.no_redact)
+    sb._install(sbx, [("autosd-gdb-run", GDB_RUN), ("autosd-dlv-run", DLV_RUN), ("autosd-dlv-build", DLV_BUILD)])
+    trigger_ids = [l.strip() for l in open(os.path.join(sbx, "trigger_ids.txt"))] if bug.lang == "go" else []
+
+    tree = os.path.join(args.workdir, os.path.basename(bug.src))
+    func = choose_function(bug, os.path.abspath(args.results), tree, args)
+    src_lines = open(os.path.join(tree, func["file"]), encoding="utf-8", errors="replace").read().split("\n")
+    body = src_lines[func["begin"] - 1:func["end"]]
+    func["lines"] = len(body)
+    json.dump(func, open(os.path.join(out_dir, "function.json"), "w"), indent=2)
+    print(f"[autosd] {bug.name}: {func['file']}:{func['name']} (lines {func['begin']}-{func['end']}) — {func['how']}",
+          flush=True)
+    numbered = "\n".join(f"{func['begin'] + i} {l}" for i, l in enumerate(body)).strip()
+    patch_tokens = max(512, min(16384, 2 * len("\n".join(body)) // 3 + 256))
+
+    # ---- upstream
+    os.environ["ASD_MODEL"] = model if api == "chat" else "unused"
+    if base_url:
+        os.environ.setdefault("OPENAI_API_BASE", base_url)
+        os.environ.setdefault("OPENAI_API_KEY", "none")
+    sys.path.insert(0, UPSTREAM)
+    import demo  # noqa: E402  (upstream, unchanged)
+    if args.replay:
+        answers = json.load(open(args.replay))
+        original_after_prime = "\n".join(body)[len(L["prime"]):] if "\n".join(body).startswith(L["prime"]) else "\n".join(body)
+
+        def query_model(prompt, end_tokens=["`"], max_tokens=100):
+            a = answers.pop(0) if answers else ""
+            return a.replace("@FUNCTION@", original_after_prime)
+        demo.query_model = query_model
+    elif api == "completion":
+        import litellm
+
+        def query_model(prompt, end_tokens=["`"], max_tokens=100):    # upstream's, over /v1/completions
+            time.sleep(8)
+            r = litellm.text_completion(model=model, prompt=prompt, api_base=base_url,
+                                        api_key=os.getenv("OPENAI_API_KEY", "none"),
+                                        custom_llm_provider="text-completion-openai",
+                                        temperature=args.temperature, max_tokens=max_tokens, stop=end_tokens)
+            text = r.choices[0].text or ""
+            for end_token in end_tokens:
+                text = text.split(end_token)[0]
+            return text
+        demo.query_model = query_model
+
+    # A hypothesis completion (stop "Experiment:") also stops at "Experiment (" and at a new
+    # "Observation" line: models copy the template's "Example 1 (gdb script):" label and would
+    # otherwise write the experiment's observation themselves (and further attempts).
+    base_query = demo.query_model
+
+    def query_model_stops(prompt, end_tokens=["`"], max_tokens=100):
+        if end_tokens == ["Experiment:"]:
+            text = base_query(prompt, end_tokens=["Experiment:", "Experiment (", "\nObservation"], max_tokens=max_tokens)
+            return text.split("Experiment (")[0].split("\nObservation")[0]
+        if end_tokens == ["`"] and max_tokens == 100:      # the experiment command
+            max_tokens = EXPERIMENT_TOKENS
+        return base_query(prompt, end_tokens=end_tokens, max_tokens=max_tokens)
+    demo.query_model = query_model_stops
+
+    class PromptBuilder(demo.PromptBuilder):
+        """Upstream's loop; the description, experiments and repair request for C / Go."""
+
+        def __init__(self, prompt, experimenter):
+            self._prompt = prompt
+            self._function_file = func["file"]
+            self._error_msg = ""
+            self._verbose = False
+            self._interaction_done = False
+            self._cr = demo.CommentRemover()
+            self.ex = experimenter
+
+        def _start_pdb(self):
+            pass
+
+        def _terminate_pdb(self):
+            pass
+
+        def _exec_pdb_command(self, debugger_cmd, with_unroll=True):
+            t0 = time.time()
+            if "AND RUN" in debugger_cmd:
+                obs = ("Unknown command; please use REPLACE." if "REPLACE" not in debugger_cmd
+                       else self.ex.edit(debugger_cmd))
+            else:
+                obs = self.ex.debug(debugger_cmd, with_unroll)
+            obs = obs.replace("`", "'")          # the observation sits inside backticks
+            self.ex.log.append({"experiment": debugger_cmd, "observation": obs, "seconds": round(time.time() - t0, 1)})
+            print(f"[autosd]   experiment {len(self.ex.log)}: {debugger_cmd[:200]!r} -> {obs[:200]!r}", flush=True)
+            return obs
+
+        def final_step(self):
+            self._trace = self._prompt
+            self._add_to_prompt(f"The repaired code (full function) is:\n\n```{L['fence']}\n{L['prime']}")
+            patch = demo.safe_query_model(self._prompt, end_tokens=["```\n"], max_tokens=patch_tokens)
+            self._add_to_prompt(patch + "```\n")
+
+        def get_solution(self):
+            sol = self._prompt.split(f"```{L['fence']}\n")[-1].split("```")[0]
+            return "\n".join(re.sub(r"^\d+ ", "", e) for e in sol.split("\n") if not e.isnumeric()).rstrip("\n")
+
+    summary_p = os.path.join(out_dir, "autosd.json")
+    summary = json.load(open(summary_p)) if os.path.exists(summary_p) else {}
+    for k in range(1, args.runs + 1):
+        rid = f"run{k}"
+        rdir = os.path.join(out_dir, "runs", rid)
+        if os.path.exists(os.path.join(rdir, "prompt.txt")) and not args.fresh:
+            print(f"[autosd] {rid}: done before (log exists; --fresh to redo)", flush=True)
+            continue
+        os.makedirs(rdir, exist_ok=True)
+        cand = os.path.join(out_dir, "candidates", f"{rid}.patch")
+        if os.path.exists(cand):
+            os.remove(cand)
+        t0 = time.time()
+        box = Sandbox(bug, sbx)
+        pb, ex, status, files, diff, truncated = None, None, "", [], "", False
+        try:
+            rc, out = box.sh(sb.setup_cmd(bug.src))
+            if rc:
+                raise SystemExit(f"sandbox setup failed: {out}")
+            if bug.lang == "go":
+                pkgs = list(dict.fromkeys(t.split("::")[0] for t in trigger_ids))
+                rc, out = box.sh("autosd-dlv-build " + " ".join(map(shlex.quote, pkgs)), timeout=3600)
+                if rc:
+                    raise SystemExit(f"debug build failed: {out[-2000:]}")
+            rc, out = box.sh("cvebench-test trigger", timeout=1200, env={"CVEBENCH_TEST_LINES": str(FAIL_LINES)})
+            failure = failure_text(out)
+            open(os.path.join(rdir, "failure.txt"), "w").write(out)
+            ex = Experimenter(box, bug, func, trigger_ids)
+            pb = PromptBuilder(template(bug, func, trig, failure, numbered), ex)
+            print(f"[autosd] {bug.name} {rid}: start ({model}, {'replay' if args.replay else api}, ≤{args.steps} attempts)",
+                  flush=True)
+            try:
+                pb.take_steps(n_steps=args.steps)
+                # the template itself mentions <DEBUGGING DONE>: look at the log after it only
+                analysis = pb._prompt.split("## Analysis", 1)[-1].split("The repaired code")[0]
+                status = "debugging done" if "<DEBUGGING DONE>" in analysis else "attempt limit"
+            except Exception as e:       # model/server errors end the run
+                status = f"error: {type(e).__name__}: {e}"
+            if pb._interaction_done:
+                sol = pb.get_solution()
+                truncated = not sol.rstrip().endswith("}")
+                fixed = L["prime"] + sol if not sol.startswith(L["prime"]) else sol
+                new = src_lines[:func["begin"] - 1] + fixed.split("\n") + src_lines[func["end"]:]
+                box.write(func["file"], "\n".join(new))
+                files, diff = sb.export_patch(box.cid, bug.src, args.workdir, cand, bug=bug)
+        finally:
+            box.kill()
+            if pb is not None:
+                open(os.path.join(rdir, "prompt.txt"), "w").write(pb._prompt)
+                open(os.path.join(rdir, "trace.txt"), "w").write(getattr(pb, "_trace", pb._prompt))
+            if ex is not None:
+                with open(os.path.join(rdir, "experiments.jsonl"), "w") as fh:
+                    fh.writelines(json.dumps(e) + "\n" for e in ex.log)
+        n = sb.patch_lines(diff)
+        summary[rid] = {"status": status, "experiments": len(ex.log) if ex else 0,
+                        "seconds": int(time.time() - t0), "model": model, "api": "replay" if args.replay else api,
+                        "localization": {k2: func[k2] for k2 in ("how", "oracle", "file", "name", "begin", "end", "rank")},
+                        "changed_files": files, "patch_lines": n, "truncated": truncated,
+                        "candidate": f"candidates/{rid}.patch" if n else None}
+        json.dump(summary, open(summary_p, "w"), indent=2)
+        print(f"[autosd] {rid}: {status}, {summary[rid]['experiments']} experiments, {summary[rid]['seconds']}s -> "
+              + (f"candidates/{rid}.patch ({n} lines)" if n else "no candidate"), flush=True)
+
+
+if __name__ == "__main__":
+    main()

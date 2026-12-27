@@ -151,18 +151,38 @@ and `patches/<bid>.fix.patch`.
 framework/tools/<tool>/
 ├── tool.json          # {"name","kind":"fl","description","reference","url","granularity":"line|function|file"}
 ├── prepare.sh         # optional; one-off setup on a fresh machine
-├── requirements.txt   # optional; pinned Python deps installed by prepare.sh
+├── versions.env       # pins: upstream commits/versions; PYTHON_VERSION=X.Y.Z for a Python tool
+├── requirements.in    # Python tool: direct dependencies (human-maintained, pinned ==)
+├── requirements.lock  # Python tool: the full tree with hashes (framework/lib/pyenv.sh lock), committed
 ├── run                # required; executable
-└── .venv/             # created by prepare.sh, git-ignored
+└── .venv/             # created by prepare.sh, git-ignored (.venv/.cvebench-stamp: what it was built from)
 ```
 
 ### 4.2 `prepare.sh`
 
 Installs everything the tool needs **into the tool directory** (a venv, a
 downloaded model, a compiled binary). It must not assume anything about the
-host beyond `python3`, `bash`, `git`, network access, and must be safe to run
-twice. Nothing is installed system-wide. If your tool has no dependencies,
-omit the file (the harness reports it as `ready`).
+host beyond the README's host requirements (`bash`, `curl`, `git`, `docker`,
+network access) and must be safe to run twice. Nothing is installed
+system-wide. If your tool has no dependencies, omit the file (the harness
+reports it as `ready`).
+
+A Python tool builds its venv with the shared helper — never with the host's
+`python3`/`pip` (rule in 6):
+
+```bash
+source "$HERE/../../lib/pyenv.sh"
+pyenv_ensure "$HERE"     # $HERE/.venv = CPython $PYTHON_VERSION + exactly requirements.lock
+```
+
+`pyenv_ensure` finds or downloads uv, installs the CPython pinned in
+`versions.env` into `framework/.python/`, (re)creates `.venv` when it is missing
+or on another interpreter, runs `uv pip sync requirements.lock` (adds what is
+missing, removes what is not locked) and writes `.venv/.cvebench-stamp`. After
+editing `requirements.in` (or `PYTHON_VERSION`), re-resolve and commit the lock:
+`framework/lib/pyenv.sh lock framework/tools/<tool>` (existing pins are kept
+unless you pass `--upgrade` / `--upgrade-package <name>`). Keep the tool's own
+post-install checks (imports, a `--selftest`) after `pyenv_ensure`.
 
 ### 4.3 `run`
 
@@ -185,6 +205,12 @@ run <results-dir> [-o <out-dir>] [--metric <name>]... [tool-specific args]
   host-installed third-party packages: call your venv explicitly
   (`$HERE/.venv/bin/python`, `$HERE/.venv/bin/<tool>`), keep the `run`
   script itself standard-library Python or bash.
+* Before touching the venv, check it with `framework/lib/venvcheck.py`
+  (stdlib): `venvcheck.require(HERE)` exits with "venv stale/broken — run
+  cvebench prepare -t <tool>" instead of a `ModuleNotFoundError` deep inside the
+  tool, and sets `PYTHONNOUSERSITE=1` for everything started from `run`;
+  `venvcheck.reexec(HERE, __file__)` does the same and re-runs the script inside
+  the venv (miniswe, openhands, looprepair).
 * Exit non-zero on failure, with a message on stderr.
 
 ### 4.4 Output: `ranking.json`
@@ -272,11 +298,12 @@ Reference implementations:
 * `framework/tools/llmao/` — a **model-based, test-free technique**: `run`
   (stdlib) picks the files to score from the spectrum and checks out the buggy
   source, then delegates to `llmao_infer.py` inside the tool's venv (torch,
-  transformers pinned in `requirements.txt`; upstream LLMAO cloned at a pinned
-  commit by `prepare.sh`, Hugging Face cache kept under `.venv/`). It shows how
-  to wrap a GPU/ML tool without touching the host Python: `prepare.sh` picks a
-  Python 3.10–3.13 interpreter or a `uv`-managed one, and `run` never imports
-  third-party packages itself.
+  transformers pinned in `requirements.in` / `requirements.lock`; upstream LLMAO
+  cloned at a pinned commit by `prepare.sh`, Hugging Face cache kept under
+  `.venv/`, carried over when `pyenv.sh` rebuilds the venv). It shows how to wrap
+  a GPU/ML tool without touching the host Python: the venv runs the CPython
+  pinned in `versions.env` (3.12.12: the tokenizers release transformers 4.46
+  needs has no 3.14 wheels), and `run` never imports third-party packages itself.
 * `framework/tools/autofl/` — an **LLM agent that needs an API**: the upstream
   Java protocol (four code-navigation functions, R repetitions, vote scoring)
   is ported to C and Go with tree-sitter function indexes. The endpoint is configured
@@ -397,10 +424,12 @@ Reference implementations:
   command it issues runs in a sandbox container started from the bug's
   **buggy image** (`cvebench:<pid>-<bid>-buggy`, see 5.7), where the tree is
   already built with the benchmark's flags and helper commands
-  `cvebench-build` / `cvebench-test [trigger|all|<vtc>]` give cheap
-  intermediate feedback. At the end the changed `src/`/`include/` C files are
-  copied onto a copy of `<workdir>` and exported with `cvebench diff` — one
-  candidate per run (`--runs R`). Trajectories are kept under `runs/run<k>/`,
+  `cvebench-build` / `cvebench-test [trigger|all|<test>]` give cheap
+  intermediate feedback (HAProxy: incremental `make`, vtest; Kubernetes: `go build`
+  / `go test -json` per package on the image's warm Go build cache). At the end the
+  changed sources (HAProxy: `src/`/`include/` C files; Go: non-test `*.go` outside
+  `vendor/`) are copied onto a copy of `<workdir>` and exported with `cvebench diff`
+  — one candidate per run (`--runs R`). The prompt has a C and a Go variant. Trajectories are kept under `runs/run<k>/`,
   per-run status/steps/time in `miniswe.json`. `-- --replay
   framework/tools/miniswe/selftest.cmds` drives the same loop from scripted
   commands instead of an LLM — a pipeline check that must yield one candidate
@@ -425,7 +454,16 @@ Reference implementations:
   the fault space is capped to the `--max-lines` lines Darjeeling's own metric
   ranks highest (it enumerates every edit at every localized line before
   searching), and files it cannot process (not UTF-8; Kaskara's clang indexer
-  crashes) are excluded (`excluded-files.json`).
+  crashes) are excluded (`excluded-files.json`). Go (Kubernetes) has no Kaskara
+  backend, so it uses Darjeeling's language-independent line operators
+  (delete / replace / insert line, `language: text`): the program image holds the
+  overlay trigger tests and runs one Go test per command (`go test -c` binaries,
+  `/cvebench/run-test <pkg> <test>`), and test-helper packages (`testing/`,
+  `fake/`, `testutil/`) are excluded from the fault space. The pinned Darjeeling
+  cannot use its line operators as shipped (an abstract `line` property shadows
+  the attrs field), so `run` starts it through a small wrapper that fixes that
+  and turns an exception inside a candidate evaluation, which Darjeeling would
+  otherwise wait on forever, into an error.
 
 * `framework/tools/looprepair/` — a **published tool one of whose stages cannot
   run on the benchmark** (LoopRepair, ICSE 2026). The part that can — its LLM
@@ -454,7 +492,9 @@ Reference implementations:
   through a small launcher (`mlrun.py`) that applies two run-time substitutions for
   local models: an output-token floor (a reasoning model's thinking counts against
   `max_tokens`) and an embeddings client for any OpenAI-compatible endpoint. Every
-  distinct sample patch is a candidate; upstream's own selection is recorded.
+  distinct sample patch is a candidate; upstream's own selection is recorded. For Go
+  (Kubernetes) the repository it sees is the failing tests' in-repo import closure
+  (`go list -deps -test`, no `vendor/`), since the whole tree does not fit the context.
 
 * `framework/tools/fangelix/` — a **semantics-based tool distributed as a Docker
   image** (FAngelix, an Angelix extension; LLVM 2.9/3.7, KLEE, Z3 toolchain). It runs
@@ -469,6 +509,22 @@ Reference implementations:
   relevant tests that start several HAProxy processes are left out of its test set
   and listed in `fangelix.json`.
 
+* `framework/tools/autosd/` — a **tool whose source is not public** (AutoSD,
+  scientific debugging with an LLM; the authors' litellm port of its demo, sent on
+  request). The source stays out of this public repository: `prepare.sh` extracts it
+  from the zip the authors sent (`framework/tools/autosd/upstream/asd_litellm.zip`,
+  git-ignored, or `AUTOSD_ZIP`) and checks each file against the sha256 sums in
+  `versions.env`, so results are tied to the exact code received. `run` imports
+  upstream's scientific-debugging loop and prompt template and replaces only what is
+  Python-specific: the function and test go into the template's Description, pdb
+  experiments run under gdb (HAProxy: every haproxy the trigger reg-test starts) or
+  Delve (Kubernetes: an unoptimised test binary; a static `dlv` built by `prepare.sh`
+  in a Go container), and `REPLACE … AND RUN` edits rebuild and run the trigger in the
+  sandbox. As in the paper, the function to debug is the ground-truth one by default
+  (perfect method-level FL — oracle information, recorded in `autosd.json`);
+  `--localization fl` takes it from an FL ranking instead. With a local server the
+  model is queried by raw text completion, which AutoSD was designed for.
+
 Shared code: `framework/lib/aprsandbox.py` — the benchmark's make arguments,
 helper commands, `setup_cmd` (hides the answer, 5.7), `bug_report`,
 `export_patch`.
@@ -476,9 +532,10 @@ helper commands, `setup_cmd` (hides the answer, 5.7), `bug_report`,
 ### 5.7 Sandboxing agents and hiding the answer
 
 Agents that execute commands should do so in a container of the bug's buggy
-image rather than on the host: it has the toolchain and `vtest`, keeps the
-agent away from the host, and is the software-under-test image (so it does
-not violate rule 6.2). When doing so, remove what would reveal the fix:
+image rather than on the host: it has the toolchain (and `vtest`, or a warm Go
+build cache), keeps the agent away from the host, and is the software-under-test
+image (so it does not violate rule 6.2). When doing so, remove what would reveal
+the fix:
 
 * `/tmp/fix.patch` — the upstream fix the image build reverse-applied;
 * `CHANGELOG` of the fixed release (it lists the fix commit's subject);
@@ -491,8 +548,9 @@ not violate rule 6.2). When doing so, remove what would reveal the fix:
   agent works on a copy (OpenHands) must also clean the image's own `/build` tree
   (`aprsandbox.setup_cmd(tree, also=[bug.src])`);
 * network access (`docker run --network none`) — upstream sources are online;
-* the crafted trigger tests' `#` comments (they describe buggy vs fixed
-  behaviour and sometimes name the fixed function) and CVE identifiers.
+* the crafted trigger tests' comments (`#` in .vtc, `//` in Go; they describe
+  buggy vs fixed behaviour and sometimes name the fixed function) and CVE
+  identifiers. Kubernetes' fixed-release `CHANGELOG/` directory goes too.
 
 The release version (`VERSION`) cannot be hidden without changing the build;
 results of LLM-based tools on these public CVEs may still be influenced by
@@ -502,9 +560,28 @@ memorisation — report it as a threat to validity.
 
 ## 6. Portability rules (all tools)
 
-* **No host-specific dependencies.** Anything beyond `bash`, `python3`, `git`,
-  `docker` is installed by `prepare.sh` into `framework/tools/<tool>/`.
-  Pin versions (`requirements.txt`, git tags, checksums).
+* **No host-specific dependencies.** Anything beyond `bash`, `curl`, `git`,
+  `docker` (and a stdlib-only `python3` for the harness) is installed by
+  `prepare.sh` into `framework/tools/<tool>/`. Pin versions (`versions.env`,
+  `requirements.lock`, git commits, checksums).
+* **The benchmark owns the Python.** A Python tool never runs on the host's
+  Python, and nothing on the host chooses its packages: its venv is built by
+  `framework/lib/pyenv.sh` from a uv-managed CPython at the exact version in
+  `versions.env` (`PYTHON_VERSION=3.12.12`; python-build-standalone, installed
+  into the git-ignored `framework/.python/`, never into the user's uv store) and
+  the tool's committed `requirements.lock` (full dependency tree with hashes,
+  resolved from `requirements.in` for that Python and `x86_64-manylinux_2_28`,
+  installed with `uv pip sync` — exact, and uv reads no `pip.conf`). Git pins and
+  special indexes belong in `requirements.in`, so they end up in the lock; the
+  only host requirement is uv, which `pyenv.sh` downloads (pinned version and
+  sha256 in `framework/lib/pyenv.env`) into `framework/.uv/` when the host has
+  none. Tool Pythons run with `PYTHONNOUSERSITE=1`. `.venv/.cvebench-stamp`
+  records the interpreter version, the lock's sha256 and the uv version;
+  `cvebench tools` and `framework/lib/venvcheck.py` (called by each `run`)
+  report `stale` when the lock or `PYTHON_VERSION` changed and `broken` when the
+  interpreter no longer runs or is not the version the venv was built for.
+  Two tools may share a venv by linking `.venv` to another tool's (cosmosfl →
+  autofl, liveswe → miniswe); it is then checked against the owner's lock.
 * **No dedicated containers for the tool itself.** The harness already uses
   Docker for the software under test; tools run on the host. (Running an
   agent's commands in a container of the bug's own image — 5.7 — is fine.) A tool that needs
@@ -573,7 +650,11 @@ for crash-driven techniques.
   in its own goroutine (the images' Go `testing` package writes the profile
   before re-panicking, `build/cover-on-panic.py`); a panic elsewhere, or a test
   timeout, loses that test's coverage and the test is excluded.
-* The external FL / APR tools under `framework/tools/` other than `flitsr`,
-  `autofl`, `cosmosfl` and `oracle` are still HAProxy-specific (vtest, gcov, `make`,
-  C parsers); the core harness (`checkout … validate`, `coverage`, built-in SBFL)
-  supports both projects.
+* Tools that support both projects: `flitsr`, `autofl`, `cosmosfl`, `oracle` and the
+  agent / LLM APR tools `miniswe`, `liveswe`, `openhands`, `magentless` (the APR
+  sandbox, `framework/lib/aprsandbox.py`, has a C and a Go variant), `darjeeling`
+  (C: Kaskara statement operators; Go: line operators) and `autosd` (gdb / Delve).
+  C-only by design:
+  `mbfl` (Mull), `llmao` (C model), `looprepair`
+  (tree-sitter-c functions, gcov traces) and `fangelix` (Angelix). The core harness
+  (`checkout … validate`, `coverage`, built-in SBFL) supports both projects.

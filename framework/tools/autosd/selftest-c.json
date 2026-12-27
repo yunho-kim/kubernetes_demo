@@ -1,0 +1,9 @@
+[
+ " the Set-Cookie2 header is searched again on every iteration.\nPrediction: If I stop at line 3438, `is_cookie2` will stay 1 after the first header.\n",
+ "b src/http_ana.c:3438 ;; c ;; p is_cookie2",
+ " The hypothesis is supported.\n\n",
+ " 2.\nHypothesis: Given that, an undefined initializer must break the build.\nPrediction: If I change line 3430, HAProxy will not compile.\n",
+ "REPLACE(3430, \"int is_cookie2 = 0;\", \"int is_cookie2 = undefined_name;\") AND RUN",
+ " The hypothesis is supported. <DEBUGGING DONE>",
+ "/* autosd replay */\n@FUNCTION@\n"
+]
