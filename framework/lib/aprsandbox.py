@@ -1,6 +1,6 @@
 """aprsandbox — shared pieces of the APR adapters that build and test the program in the
 bug's image (framework/tools/miniswe, liveswe, openhands, magentless, darjeeling,
-looprepair). Stdlib only.
+looprepair, autosd). Stdlib only.
 
 An agent's commands run in a sandbox container of the bug's buggy image
 (cvebench:<pid>-<bid>-buggy: the source tree already built with the benchmark's
@@ -191,7 +191,10 @@ for pkg, names in bypkg.items():
                 and not l.lstrip().startswith(("=== RUN", "=== PAUSE", "=== CONT"))]
         if not res:
             body = [l for l in (r.stdout + r.stderr).splitlines() if l.strip() and not l.startswith("{")]
-        for l in body[-15:]:
+        # default: the last 15 lines; CVEBENCH_TEST_LINES=N: the first N (a panic's message and
+        # top frames come first)
+        head = int(os.environ.get("CVEBENCH_TEST_LINES") or 0)
+        for l in (body[:head] if head > 0 else body[-15:]):
             print("    " + l.strip()[:300])
 if len(passed) <= 20:
     print("\n".join(passed))

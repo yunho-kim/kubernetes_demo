@@ -1,0 +1,9 @@
+[
+ " the directory is validated only for flag-like values.\nPrediction: If I stop at line 261, `src.Directory` will be the test's directory value.\n",
+ "b pkg/volume/git_repo/git_repo.go:261 ;; c ;; p src.Directory",
+ " The hypothesis is supported.\n\n",
+ " 2.\nHypothesis: Given that, returning an undefined value here must break the build.\nPrediction: If I change the final return, the test package will not compile.\n",
+ "REPLACE(264, \"return nil\", \"return undefinedName\") AND RUN",
+ " The hypothesis is supported. <DEBUGGING DONE>",
+ " /*autosd-replay*/@FUNCTION@\n"
+]

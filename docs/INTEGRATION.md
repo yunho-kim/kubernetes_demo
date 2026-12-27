@@ -509,6 +509,22 @@ Reference implementations:
   relevant tests that start several HAProxy processes are left out of its test set
   and listed in `fangelix.json`.
 
+* `framework/tools/autosd/` — a **tool whose source is not public** (AutoSD,
+  scientific debugging with an LLM; the authors' litellm port of its demo, sent on
+  request). The source stays out of this public repository: `prepare.sh` extracts it
+  from the zip the authors sent (`framework/tools/autosd/upstream/asd_litellm.zip`,
+  git-ignored, or `AUTOSD_ZIP`) and checks each file against the sha256 sums in
+  `versions.env`, so results are tied to the exact code received. `run` imports
+  upstream's scientific-debugging loop and prompt template and replaces only what is
+  Python-specific: the function and test go into the template's Description, pdb
+  experiments run under gdb (HAProxy: every haproxy the trigger reg-test starts) or
+  Delve (Kubernetes: an unoptimised test binary; a static `dlv` built by `prepare.sh`
+  in a Go container), and `REPLACE … AND RUN` edits rebuild and run the trigger in the
+  sandbox. As in the paper, the function to debug is the ground-truth one by default
+  (perfect method-level FL — oracle information, recorded in `autosd.json`);
+  `--localization fl` takes it from an FL ranking instead. With a local server the
+  model is queried by raw text completion, which AutoSD was designed for.
+
 Shared code: `framework/lib/aprsandbox.py` — the benchmark's make arguments,
 helper commands, `setup_cmd` (hides the answer, 5.7), `bug_report`,
 `export_patch`.
@@ -636,8 +652,9 @@ for crash-driven techniques.
   timeout, loses that test's coverage and the test is excluded.
 * Tools that support both projects: `flitsr`, `autofl`, `cosmosfl`, `oracle` and the
   agent / LLM APR tools `miniswe`, `liveswe`, `openhands`, `magentless` (the APR
-  sandbox, `framework/lib/aprsandbox.py`, has a C and a Go variant), and `darjeeling`
-  (C: Kaskara statement operators; Go: line operators). C-only by design:
+  sandbox, `framework/lib/aprsandbox.py`, has a C and a Go variant), `darjeeling`
+  (C: Kaskara statement operators; Go: line operators) and `autosd` (gdb / Delve).
+  C-only by design:
   `mbfl` (Mull), `llmao` (C model), `looprepair`
   (tree-sitter-c functions, gcov traces) and `fangelix` (Angelix). The core harness
   (`checkout … validate`, `coverage`, built-in SBFL) supports both projects.
