@@ -3,9 +3,9 @@
 automated debugging via large language model-driven scientific debugging, EMSE 2025).
 
     run <results-dir> <workdir> -o <out-dir> [--localization perfect|fl] [--fl sbfl:ochiai]
-        [--function FILE:LINE] [--steps 3] [--runs 1] [--model M] [--base-url URL]
-        [--api completion|chat] [--temperature 0] [--keep-comments] [--no-redact] [--fresh]
-        [--replay FILE]
+        [--function FILE:LINE] [--steps 3] [--error-retries 3] [--runs 1] [--jobs 1]
+        [--query-delay 0] [--model M] [--base-url URL] [--api completion|chat] [--temperature 0]
+        [--keep-comments] [--no-redact] [--fresh] [--replay FILE]
 
 LLM endpoint: OPENAI_BASE_URL (or --base-url) of an OpenAI-compatible server, OPENAI_API_KEY,
 ASD_MODEL (or --model; default: the first model the server lists) — or, without a base URL, any
@@ -17,8 +17,8 @@ What is AutoSD's and what is cvebench's
     (PromptBuilder.single_step / take_steps: Hypothesis + Prediction, Experiment, Observation,
     Conclusion; stop at <DEBUGGING DONE>; at most --steps attempts, 3 = the paper's and the demo's
     limit), the query parameters (temperature 0, upstream's stop tokens and token limits, 5
-    retries, 8 s before every query) and the prompt template zero_shot_detailed.txt (the
-    scientific-method instructions and examples).
+    retries; upstream's 8 s before every query is --query-delay, default 0 for a local server) and
+    the prompt template zero_shot_detailed.txt (the scientific-method instructions and examples).
   * Adapted to C / Go (the demo debugs one Python function with pdb):
       function      the paper gives AutoSD the buggy method ("perfect method-level FL"):
                     --localization perfect (default) = the function enclosing the first
@@ -60,6 +60,17 @@ What is AutoSD's and what is cvebench's
                     is refused outside the function's lines (upstream shows only the function);
                     REPLACE arguments are read as string literals (\" \n \t), upstream's csv
                     reading only when that fails (csv splits a C / Go string literal at \").
+      attempts      an experiment the tools could not carry out (a debugger error such as an
+                    unknown symbol or a bad breakpoint, an edit outside the function or of text
+                    the line does not hold, an unparsable command) does not use up one of the
+                    --steps attempts, at most --error-retries (default 3; 0 = upstream) times a
+                    run; the error stays in the log for the model to read. Build failures and
+                    test results count. autosd.json records experiment_errors, error_retries and
+                    temperature per run.
+      sandboxes     a worker sets its sandbox up once (setup, Delve build, the trigger's failure:
+                    the same for every run) and reuses it for its runs, restoring the function's
+                    file after each; --jobs N runs N workers (N sandboxes) at once, the LLM
+                    queries one at a time.
 Outputs: candidates/run<k>.patch; runs/run<k>/ prompt.txt (the whole log), trace.txt (up to the
 repair request), experiments.jsonl, failure.txt; function.json; autosd.json (summary).
 --replay FILE: no LLM — the model's completions come from FILE (a JSON list, in order; "@FUNCTION@"
@@ -73,8 +84,10 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -91,6 +104,14 @@ FAIL_LINES = 40               # lines of each failing test's output (cvebench-te
 LANG = {"c": dict(name="C", fence="c", prime="", test_fence="", debugger="gdb"),
         "go": dict(name="Go", fence="go", prime="func", test_fence="go", debugger="delve")}
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
+# Observations of an experiment the tools could not carry out (the command, not the program, is
+# at fault): a debugger error (unknown symbol, bad breakpoint, malformed expression), an edit
+# outside the function or of text the line does not hold, an unparsable command. Build failures,
+# test results and "[The breakpoint line was not covered by the test.]" are real observations.
+EXPERIMENT_ERROR = re.compile(
+    r"^(Command failed|Could not parse |line \d+ is not in the function under debugging|expr .* not found in line"
+    r"|Unknown command|No source file named|No line \d+ in |No symbol .* in current context|There is no member named"
+    r"|A syntax error in expression|\[no output\]|\[no debugger output\])", re.S)
 
 
 # ------------------------------------------------------------------ the function to debug
@@ -305,7 +326,7 @@ class Experimenter:
             try:
                 replace_line, org_expr, new_expr = list(csv.reader([replace_cmd], skipinitialspace=True))[0]
                 replace_line = int(replace_line)
-            except ValueError:
+            except (ValueError, csv.Error):      # csv.Error: e.g. a newline in an unquoted field
                 return f"Could not parse {replace_cmd}; please specify three arguments."
         if not self.func["begin"] <= replace_line <= self.func["end"]:
             # upstream's debugging.py holds only the function (and the test): no other line exists
@@ -437,12 +458,32 @@ while IFS= read -r l; do ex+=(-ex "$l"); done < /tmp/autosd-gdb.cmds
 exec 3>&1 4>&2
 SHELL=/bin/bash gdb -q -batch -nx "${ex[@]}" "$HAPROXY_SRC/haproxy" >"$out" 2>&1 </dev/null &
 g=$!
+# vtest stops a haproxy by signalling this wrapper (in the end with SIGKILL, which no trap sees) and
+# then waits for its output pipe to close, which gdb and the haproxy under it hold: without this
+# watcher (which holds none of vtest's fds) every experiment lasted until vtest's -t timeout.
+w=$$
+( while read -r _ _ st _ < /proc/$w/stat && [ "$st" != Z ]; do sleep 0.2; done
+  pkill -KILL -P "$g"; kill -KILL "$g" ) </dev/null >/dev/null 2>&1 3>&- 4>&- &
 trap 'pkill -TERM -P "$g" 2>/dev/null' TERM INT
 wait "$g"; wait "$g"
 EOF
 chmod +x /tmp/autosd-gdb/haproxy
 cd "$HAPROXY_SRC" || exit 2
-HAPROXY_PROGRAM=/tmp/autosd-gdb/haproxy timeout -s KILL 300 vtest -t 240 /cvebench/trigger.vtc >/tmp/autosd-vtest.log 2>&1
+HAPROXY_PROGRAM=/tmp/autosd-gdb/haproxy timeout -s KILL 300 vtest -t 240 /cvebench/trigger.vtc >/tmp/autosd-vtest.log 2>&1 &
+v=$!
+# Once every gdb has gone through its commands, all its output is in and the experiment is over;
+# a haproxy that gdb -batch killed at the end (e.g. 50 breakpoint hits during start-up) would leave
+# vtest's client waiting for its 120 s rx timeout. 2 s with no gdb running ends the reg-test.
+idle=0
+while kill -0 "$v" 2>/dev/null; do
+  if ls /tmp/autosd-gdb/*.out >/dev/null 2>&1 && ! pgrep -x gdb >/dev/null; then
+    idle=$((idle + 1)); [ "$idle" -ge 10 ] && { echo "[autosd: every gdb done, reg-test stopped]"; kill -KILL "$v"; pkill -KILL -x vtest; break; }
+  else
+    idle=0
+  fi
+  sleep 0.2
+done >>/tmp/autosd-vtest.log
+wait "$v" 2>/dev/null
 pkill -KILL -x gdb 2>/dev/null; pkill -KILL -x haproxy 2>/dev/null
 for f in $(ls /tmp/autosd-gdb/*.out 2>/dev/null | sort); do echo "@@AUTOSD-PROCESS@@"; cat "$f"; done
 true
@@ -495,6 +536,10 @@ def main():
     ap.add_argument("--function", default=None, metavar="FILE:LINE", help="debug the function enclosing FILE:LINE")
     ap.add_argument("--steps", type=int, default=3, help="max scientific-debugging attempts (paper and demo: 3)")
     ap.add_argument("--runs", type=int, default=1, help="independent runs (one candidate each)")
+    ap.add_argument("--jobs", type=int, default=1, help="runs at the same time, each worker in its own sandbox")
+    ap.add_argument("--query-delay", type=float, default=0.0, help="seconds before every query (upstream: 8)")
+    ap.add_argument("--error-retries", type=int, default=3,
+                    help="experiments the tools could not carry out that do not count as attempts (0 = upstream)")
     ap.add_argument("--model", default=os.getenv("ASD_MODEL"))
     ap.add_argument("--base-url", default=os.getenv("OPENAI_BASE_URL"))
     ap.add_argument("--api", choices=("completion", "chat"), default=None,
@@ -547,6 +592,8 @@ def main():
     sys.path.insert(0, UPSTREAM)
     import demo  # noqa: E402  (upstream, unchanged)
     if args.replay:
+        if args.jobs != 1:
+            raise SystemExit("[autosd] --replay needs --jobs 1 (one list of completions, in order)")
         answers = json.load(open(args.replay))
         original_after_prime = "\n".join(body)[len(L["prime"]):] if "\n".join(body).startswith(L["prime"]) else "\n".join(body)
 
@@ -557,12 +604,15 @@ def main():
     elif api == "completion":
         import litellm
 
+        llm_lock = threading.Lock()
+
         def query_model(prompt, end_tokens=["`"], max_tokens=100):    # upstream's, over /v1/completions
-            time.sleep(8)
-            r = litellm.text_completion(model=model, prompt=prompt, api_base=base_url,
-                                        api_key=os.getenv("OPENAI_API_KEY", "none"),
-                                        custom_llm_provider="text-completion-openai",
-                                        temperature=args.temperature, max_tokens=max_tokens, stop=end_tokens)
+            time.sleep(args.query_delay)
+            with llm_lock:
+                r = litellm.text_completion(model=model, prompt=prompt, api_base=base_url,
+                                            api_key=os.getenv("OPENAI_API_KEY", "none"),
+                                            custom_llm_provider="text-completion-openai",
+                                            temperature=args.temperature, max_tokens=max_tokens, stop=end_tokens)
             text = r.choices[0].text or ""
             for end_token in end_tokens:
                 text = text.split(end_token)[0]
@@ -594,6 +644,7 @@ def main():
             self._interaction_done = False
             self._cr = demo.CommentRemover()
             self.ex = experimenter
+            self.retries = 0
 
         def _start_pdb(self):
             pass
@@ -609,9 +660,33 @@ def main():
             else:
                 obs = self.ex.debug(debugger_cmd, with_unroll)
             obs = obs.replace("`", "'")          # the observation sits inside backticks
-            self.ex.log.append({"experiment": debugger_cmd, "observation": obs, "seconds": round(time.time() - t0, 1)})
+            self.ex.log.append({"experiment": debugger_cmd, "observation": obs, "seconds": round(time.time() - t0, 1),
+                                "error": bool(EXPERIMENT_ERROR.match(obs.strip()))})
             print(f"[autosd]   experiment {len(self.ex.log)}: {debugger_cmd[:200]!r} -> {obs[:200]!r}", flush=True)
             return obs
+
+        def take_steps(self, n_steps=3):
+            """Upstream's loop (at most n_steps attempts, then the repair), except that an
+            experiment the tools could not carry out (EXPERIMENT_ERROR) does not use up an
+            attempt, at most --error-retries times per run: the error stays in the log, so the
+            model reads it (the template's "The previous experiment ended in an error") and tries
+            another experiment."""
+            done = 0
+            while done < n_steps:
+                n = len(self.ex.log)
+                final = done == n_steps - 1
+                self.single_step(is_final=final)
+                if self._interaction_done:
+                    break
+                if len(self.ex.log) > n and self.ex.log[-1]["error"] and self.retries < args.error_retries:
+                    self.retries += 1
+                    if final:                    # upstream adds "Attempt" only before a further attempt
+                        self._add_to_prompt("Attempt")
+                    continue
+                done += 1
+            if not self._interaction_done:
+                self.final_step()
+                self._interaction_done = True
 
         def final_step(self):
             self._trace = self._prompt
@@ -625,33 +700,65 @@ def main():
 
     summary_p = os.path.join(out_dir, "autosd.json")
     summary = json.load(open(summary_p)) if os.path.exists(summary_p) else {}
+    queue = []
     for k in range(1, args.runs + 1):
         rid = f"run{k}"
-        rdir = os.path.join(out_dir, "runs", rid)
-        if os.path.exists(os.path.join(rdir, "prompt.txt")) and not args.fresh:
+        if os.path.exists(os.path.join(out_dir, "runs", rid, "prompt.txt")) and not args.fresh:
             print(f"[autosd] {rid}: done before (log exists; --fresh to redo)", flush=True)
-            continue
+        else:
+            queue.append(rid)
+    lock, boxes, failed = threading.Lock(), set(), []
+    qfile = shlex.quote(func["file"])
+
+    def new_box():
+        """A sandbox set up once and reused by the runs of one worker: the setup, the Delve build
+        and the trigger's failure are the same for every run. The function's file is copied here
+        and copied back (new mtime, so make rebuilds) after every run."""
+        t0 = time.time()
+        box = Sandbox(bug, sbx)
+        with lock:
+            boxes.add(box)
+        try:
+            rc, out = box.sh(sb.setup_cmd(bug.src))
+            if rc:
+                raise RuntimeError(f"sandbox setup failed: {out}")
+            if bug.lang == "go":
+                pkgs = list(dict.fromkeys(t.split("::")[0] for t in trigger_ids))
+                rc, out = box.sh("autosd-dlv-build " + " ".join(map(shlex.quote, pkgs)), timeout=3600)
+                if rc:
+                    raise RuntimeError(f"debug build failed: {out[-2000:]}")
+            rc, failure_out = box.sh("cvebench-test trigger", timeout=1200, env={"CVEBENCH_TEST_LINES": str(FAIL_LINES)})
+            rc, out = box.sh(f"cp {qfile} /tmp/autosd-orig")
+            if rc:
+                raise RuntimeError(f"cannot copy {func['file']}: {out}")
+        except BaseException:
+            drop_box(box)
+            raise
+        print(f"[autosd] {bug.name}: sandbox ready in {int(time.time() - t0)}s", flush=True)
+        return box, failure_out, int(time.time() - t0)
+
+    def drop_box(box):
+        box.kill()
+        with lock:
+            boxes.discard(box)
+
+    def reset(box):
+        rc, _ = box.sh("pkill -KILL -x gdb; pkill -KILL -x haproxy; pkill -KILL -x vtest; pkill -KILL -x dlv; "
+                       f"cp /tmp/autosd-orig {qfile}")
+        return rc == 0
+
+    def one_run(box, failure_out, setup_s, rid):
+        rdir = os.path.join(out_dir, "runs", rid)
         os.makedirs(rdir, exist_ok=True)
         cand = os.path.join(out_dir, "candidates", f"{rid}.patch")
         if os.path.exists(cand):
             os.remove(cand)
         t0 = time.time()
-        box = Sandbox(bug, sbx)
         pb, ex, status, files, diff, truncated = None, None, "", [], "", False
         try:
-            rc, out = box.sh(sb.setup_cmd(bug.src))
-            if rc:
-                raise SystemExit(f"sandbox setup failed: {out}")
-            if bug.lang == "go":
-                pkgs = list(dict.fromkeys(t.split("::")[0] for t in trigger_ids))
-                rc, out = box.sh("autosd-dlv-build " + " ".join(map(shlex.quote, pkgs)), timeout=3600)
-                if rc:
-                    raise SystemExit(f"debug build failed: {out[-2000:]}")
-            rc, out = box.sh("cvebench-test trigger", timeout=1200, env={"CVEBENCH_TEST_LINES": str(FAIL_LINES)})
-            failure = failure_text(out)
-            open(os.path.join(rdir, "failure.txt"), "w").write(out)
+            open(os.path.join(rdir, "failure.txt"), "w").write(failure_out)
             ex = Experimenter(box, bug, func, trigger_ids)
-            pb = PromptBuilder(template(bug, func, trig, failure, numbered), ex)
+            pb = PromptBuilder(template(bug, func, trig, failure_text(failure_out), numbered), ex)
             print(f"[autosd] {bug.name} {rid}: start ({model}, {'replay' if args.replay else api}, ≤{args.steps} attempts)",
                   flush=True)
             try:
@@ -669,7 +776,6 @@ def main():
                 box.write(func["file"], "\n".join(new))
                 files, diff = sb.export_patch(box.cid, bug.src, args.workdir, cand, bug=bug)
         finally:
-            box.kill()
             if pb is not None:
                 open(os.path.join(rdir, "prompt.txt"), "w").write(pb._prompt)
                 open(os.path.join(rdir, "trace.txt"), "w").write(getattr(pb, "_trace", pb._prompt))
@@ -677,15 +783,59 @@ def main():
                 with open(os.path.join(rdir, "experiments.jsonl"), "w") as fh:
                     fh.writelines(json.dumps(e) + "\n" for e in ex.log)
         n = sb.patch_lines(diff)
-        summary[rid] = {"status": status, "experiments": len(ex.log) if ex else 0,
-                        "seconds": int(time.time() - t0), "model": model, "api": "replay" if args.replay else api,
-                        "localization": {k2: func[k2] for k2 in ("how", "oracle", "file", "name", "begin", "end", "rank")},
-                        "changed_files": files, "patch_lines": n, "truncated": truncated,
-                        "candidate": f"candidates/{rid}.patch" if n else None}
-        json.dump(summary, open(summary_p, "w"), indent=2)
+        with lock:
+            summary[rid] = {"status": status, "experiments": len(ex.log) if ex else 0,
+                            "experiment_errors": sum(e.get("error", False) for e in ex.log) if ex else 0,
+                            "error_retries": args.error_retries, "temperature": args.temperature,
+                            "seconds": int(time.time() - t0), "setup_seconds": setup_s,
+                            "model": model, "api": "replay" if args.replay else api,
+                            "localization": {k2: func[k2] for k2 in ("how", "oracle", "file", "name", "begin", "end", "rank")},
+                            "changed_files": files, "patch_lines": n, "truncated": truncated,
+                            "candidate": f"candidates/{rid}.patch" if n else None}
+            json.dump(summary, open(summary_p, "w"), indent=2)
         print(f"[autosd] {rid}: {status}, {summary[rid]['experiments']} experiments, {summary[rid]['seconds']}s -> "
               + (f"candidates/{rid}.patch ({n} lines)" if n else "no candidate"), flush=True)
 
+    def worker():
+        box = None
+        try:
+            while True:
+                with lock:
+                    if not queue or failed:
+                        return
+                    rid = queue.pop(0)
+                setup_s = 0
+                if box is None:
+                    box, failure_out, setup_s = new_box()
+                try:
+                    one_run(box, failure_out, setup_s, rid)
+                finally:
+                    if not reset(box):       # a broken sandbox: the next run sets up a new one
+                        drop_box(box)
+                        box = None
+        except BaseException as e:
+            with lock:
+                failed.append(e)
+        finally:
+            if box is not None:
+                drop_box(box)
+
+    def on_term(signum, frame):      # stop: kill the sandboxes; unfinished runs have no log and are redone
+        with lock:
+            for b in list(boxes):
+                b.kill()
+        os._exit(128 + signum)
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+
+    threads = [threading.Thread(target=worker, daemon=True) for _ in range(min(args.jobs, len(queue)))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        while t.is_alive():
+            t.join(1)
+    if failed:
+        raise SystemExit(f"[autosd] {type(failed[0]).__name__}: {failed[0]}")
 
 if __name__ == "__main__":
     main()

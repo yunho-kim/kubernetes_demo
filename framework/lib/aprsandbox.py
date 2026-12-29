@@ -296,6 +296,9 @@ def write_helpers(bug, sbx, keep_comments=False, redact=True):
     return trig
 
 
+GO_TEST_MAX_LINES, GO_TEST_HEAD, GO_TEST_TAIL = 300, 150, 120   # an upstream Go test shown whole up to 300 lines
+
+
 def _go_test_text(bug, tid, keep_comments, redact):
     """(file, source) of a Go trigger test as the agent sees it: a crafted (overlay) test file
     whole; an upstream test's function, or for a table subtest its table entry."""
@@ -324,11 +327,17 @@ def _go_test_text(bug, tid, keep_comments, redact):
                     ind = len(body[st]) - len(body[st].lstrip())
                     en = next((i for i in range(at, len(body)) if body[i].strip().startswith("}")
                                and len(body[i]) - len(body[i].lstrip()) == ind), at)
-                    return rel, _clean(f"// a table entry of {top}\n" + "\n".join(body[st:en + 1]) + "\n",
-                                       keep_comments, redact, "//")
-            if len(body) > 150:
-                body = body[:150] + [f"\t// ... {len(body) - 150} more lines, see {rel}"]
-            return rel, _clean("\n".join(body) + "\n", keep_comments, redact, "//")
+                    return rel, (f"// a table entry of {top}\n"     # added after _clean, which drops // lines
+                                 + _clean("\n".join(body[st:en + 1]) + "\n", keep_comments, redact, "//"))
+            # A long test function is shortened to its head and tail: table tests append their
+            # newest cases (often the trigger's) at the end of the table, so a head-only cut can
+            # drop the very case that fails (kubernetes-1's TestPlugin, 224 lines). The marker is a
+            # block comment added after the comments are stripped, so it survives _clean.
+            body = _clean("\n".join(body) + "\n", keep_comments, redact, "//").splitlines()
+            if len(body) > GO_TEST_MAX_LINES:
+                body = (body[:GO_TEST_HEAD] + [f"\t/* ... {len(body) - GO_TEST_HEAD - GO_TEST_TAIL} lines"
+                                               f" omitted, see {rel} */"] + body[-GO_TEST_TAIL:])
+            return rel, "\n".join(body) + "\n"
     return None, ""
 
 
